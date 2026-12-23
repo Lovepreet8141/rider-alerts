@@ -23,6 +23,15 @@ volume, so nothing depends on anyone watching: while you sleep it keeps recordin
 - **Deployment change**: remove the `MUNICH_SERVICE_AREA_ID` variable in Railway (or leave it empty) — with it set, events
   of other cities are ignored. Make sure the MotionTools webhook is not limited to one service area.
 
+## 10.0.0 small — Intercom bot, live orders and Slack alerts only (built on 9.9.0)
+
+* **On by default.** Stays: Intercom bot (customer number and address), automations, live board, orders, order alerts to Slack.
+  Off: performance, PTOD under 30, restaurants, riders & fleets, staffing, evidence pack, morning and Monday reports.
+* **First start:** a new small database is made with all settings, riders and the last 3 days. The old one is set aside as
+  `quickzi-full-history.db` (download in Settings → System, or `/history.db`) and deleted after 7 days.
+* `LITE=0` in Railway switches the reports back on (they start again from the days that are stored then).
+* Safety net: above 600 MB of memory the app restarts itself between 3 and 6 am.
+
 ## 9.8.1 — Every rider told apart (@login next to the name) · "accounts that move together" by GPS
 
 * **@login next to every rider name.** Three riders called "Virat" are now Virat @virat.muc2, Virat @virat_k and Virat ☎ …4471.

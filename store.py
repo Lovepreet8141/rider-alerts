@@ -171,7 +171,8 @@ def _count(values) -> dict:
 
 
 class Store:
-    def __init__(self, path: str):
+    def __init__(self, path: str, lite: bool = False):
+        self.lite = lite
         os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
         self.path = path
         self.db = sqlite3.connect(path, check_same_thread=False)        # the ONE writer connection (guarded by self.lock)
@@ -184,7 +185,7 @@ class Store:
         with self.lock:
             # WAL + synchronous=NORMAL: a commit no longer fsyncs the main file (the Railway volume is slow at that);
             # the data is still safe against process crashes.  busy_timeout: never fail on a short lock.
-            for pragma in ("journal_mode=WAL", "synchronous=NORMAL", "busy_timeout=5000", "temp_store=MEMORY", "cache_size=-20000"):
+            for pragma in ("journal_mode=WAL", "synchronous=NORMAL", "busy_timeout=5000", "temp_store=MEMORY", "cache_size=-4000" if lite else "cache_size=-20000"):
                 try:
                     self.db.execute(f"PRAGMA {pragma}")
                 except Exception:
@@ -263,7 +264,7 @@ class Store:
         if c is None:
             c = sqlite3.connect(self.path, check_same_thread=False)
             c.row_factory = sqlite3.Row
-            for pragma in ("busy_timeout=5000", "temp_store=MEMORY", "cache_size=-4000", "query_only=1"):
+            for pragma in ("busy_timeout=5000", "temp_store=MEMORY", "cache_size=-1000" if self.lite else "cache_size=-4000", "query_only=1"):
                 try:
                     c.execute(f"PRAGMA {pragma}")
                 except Exception:
@@ -706,7 +707,7 @@ class Store:
     POSITION_KEEP_DAYS = 2
 
     def record_position(self, rid, lat, lng, order_id, now: datetime):
-        if lat is None or lng is None:
+        if lat is None or lng is None or self.lite:          # small version: the live position is enough, no GPS history
             return
         last_at = getattr(self, "_last_pos", None)
         if last_at is None:
@@ -738,7 +739,7 @@ class Store:
     def cleanup(self, now: datetime, keep_days: int = 35, max_rows: int | None = None) -> int:
         """Only the last keep_days days stay in the database (35 = this month plus last week, on any day of the month).
         Older orders, alerts, sessions, hand-backs, shifts and messages are deleted; the daily summary numbers stay."""
-        keep_days = max(8, int(keep_days or 35))
+        keep_days = max(3 if self.lite else 8, int(keep_days or 35))
         cut_at, cut_day = iso(now - timedelta(days=keep_days)), day_key(now - timedelta(days=keep_days))
         n = self._chunked("DELETE FROM positions WHERE rowid IN (SELECT rowid FROM positions WHERE at < ? LIMIT 2000)", (iso(now - timedelta(days=self.POSITION_KEEP_DAYS)),))
         n += self._chunked("DELETE FROM rider_sessions WHERE rowid IN (SELECT rowid FROM rider_sessions WHERE online_at < ? LIMIT 2000)", (cut_at,))

@@ -62,7 +62,7 @@ class Rules:
 
 
 # ---------------------------------------------------------------- helpers
-@lru_cache(maxsize=262144)
+@lru_cache(maxsize=16384)
 def _ts_str(v: str) -> Optional[datetime]:
     try:
         return datetime.fromisoformat(v.replace("Z", "+00:00")).astimezone(UTC)

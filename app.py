@@ -45,6 +45,7 @@ import brain
 from replies import RiderFlows, QUERIES, QUERY_DEFAULT, INTENT_LABEL, TEXTS_VERSION, DEFAULT_OFF, classify, classify_burst, render_query
 from orders import BERLIN, UTC, RiderTracker, Rules, evaluate, hhmm, iso, leg_stillness, mins, on_time, parse_booking, phase_from, phase_minutes, planned_at, restaurant_waits, ts
 import store as store_mod
+import lite
 from store import Store, day_key, day_start
 
 log = logging.getLogger("quickzi")
@@ -80,10 +81,12 @@ DATA_DIR = Path(env("DATA_DIR", ".") or ".")
 DATA_DIR.mkdir(parents=True, exist_ok=True)
 AREAS = [a.strip() for a in env("MUNICH_SERVICE_AREA_ID").split(",") if a.strip()]
 GPS_EVENTS = ("driver_location_updated",)        # 90 % of all events; processed live, never written to disk
-EVENT_FILE_DAYS = 3                               # daily raw-event files kept on the volume
-KEEP_DAYS = int(env("KEEP_DAYS", "35") or 35)     # days of orders kept in the database: this month + last week
-ARCHIVE_DAYS = int(env("ARCHIVE_DAYS", "7") or 7) # after this, an order keeps its numbers but not its raw details
-MEM_RESTART_MB = int(env("MEM_RESTART_MB", "1500") or 1500)   # safety net: restart at night above this memory
+EVENT_FILE_DAYS = 2                               # daily raw-event files kept on the volume
+LITE = env("LITE", "1") not in ("0", "off", "no", "false")   # small version: Intercom bot, live orders, Slack alerts — no reports
+HISTORY_KEEP_DAYS = 7                             # the full history set aside by the small version is deleted after this
+KEEP_DAYS = int(env("KEEP_DAYS", "") or (3 if LITE else 35))     # days of orders kept in the database: this month + last week
+ARCHIVE_DAYS = int(env("ARCHIVE_DAYS", "") or 7) # after this, an order keeps its numbers but not its raw details
+MEM_RESTART_MB = int(env("MEM_RESTART_MB", "") or (600 if LITE else 1500))   # safety net: restart at night above this memory
 
 
 def event_file(now: datetime) -> Path:
@@ -138,16 +141,15 @@ def seen_keys_from_log() -> list:
             with open(path, "rb") as f:
                 start = max(0, size - 80 * 1024 * 1024)
                 f.seek(start)
-                data = f.read(size - start)
-            lines = data.decode("utf-8", "ignore").splitlines()
-            if start and lines:
-                lines = lines[1:]
-            for line in lines:
-                try:
+                if start:
+                    f.readline()                  # probably cut in half
+                todo = lambda: iter(lambda: f.readline() if f.tell() < size else b"", b"")   # line by line: never 80 MB in memory
+                for line in todo():
+                  try:
                     k = event_key(json.loads(line))
-                except Exception:
+                  except Exception:
                     continue
-                if k is not None:
+                  if k is not None:
                     keys.append(k)
         except Exception as e:
             log.warning("could not read %s for repeat protection: %s", path, e)
@@ -204,6 +206,8 @@ def housekeeping(now: datetime, startup: bool = False):
     except Exception as e:
         log.warning("archive failed: %s", e)
     forgot = tracker.prune(now) + prune_memory(now)
+    if LITE and lite.drop_history(DATA_DIR, HISTORY_KEEP_DAYS):
+        store.log("info", "the old full history was deleted (7 days after the change to the small version)")
     rep = disk_report()
     # never at startup: a VACUUM can take minutes and every request waits on the lock. Run it when the volume is filling
     # up, or when deleted rows left a lot of empty space inside the file (after old days were removed).
@@ -220,11 +224,15 @@ def housekeeping(now: datetime, startup: bool = False):
     return rep
 SYNC_SECONDS = int(env("SYNC_SECONDS", "30") or 30)
 CITY = env("CITY_NAME", "Munich") or "Munich"
-VERSION = "9.9.0"
+VERSION = "10.0.0" + (" small" if LITE else "")
 STARTED = datetime.now(UTC)
 
 mt = MotionTools(MT_TOKEN)
-store = Store(str(DATA_DIR / "quickzi.db"))
+LITE_NOTE = lite.shrink_database(DATA_DIR, KEEP_DAYS) if LITE else ""
+store = Store(str(DATA_DIR / "quickzi.db"), lite=LITE)
+if LITE_NOTE:
+    log.info(LITE_NOTE)
+    store.log("info", LITE_NOTE)
 rules = Rules()
 rules.apply(store.get_settings())
 store_mod.set_day_start(rules.day_start_hour)
@@ -234,10 +242,18 @@ tracker = RiderTracker()
 app = FastAPI()
 
 
+LITE_OFF = ("/api/v2/performance", "/api/v2/restaurant", "/api/v2/riders", "/api/v2/review", "/api/v2/twins", "/api/v2/staffing",
+            "/api/v2/under30", "/api/v2/evidence", "/export/", "/export-plan.csv", "/api/insights", "/api/staffing", "/api/daily",
+            "/api/fleets", "/api/riders-page", "/api/report/", "/api/slack/weekly", "/api/shifts")
+
+
 @app.middleware("http")
 async def _slow_request_log(request: Request, call_next):
     """Anything slower than 2 s is written to the system log with its path — Settings → System shows it."""
     t0 = time.monotonic()
+    if LITE and request.url.path.startswith(LITE_OFF):
+        from fastapi.responses import JSONResponse
+        return JSONResponse({"detail": "This page is switched off in the small version."}, status_code=410)
     if request.method != "GET" and request.url.path.startswith("/api/") \
             and not request.url.path.startswith(("/api/intercom", "/api/automations", "/api/alerts", "/api/login")):
         _RCACHE.clear()                                   # data behind the reports changed (reasons, fleets, shifts…)
@@ -1106,6 +1122,8 @@ def webhook_watch(now: datetime):
 
 def snapshot_yesterday(now: datetime):
     """Freeze yesterday's report once per day (5 min after the operating day rolls over)."""
+    if LITE:
+        return
     local = now.astimezone(BERLIN)
     yday = day_key(now - timedelta(days=1))
     if STATE["sync"]["last_snapshot"] == yday or (local.hour == store_mod.DAY_STARTS_AT and local.minute < 5):
@@ -1207,6 +1225,10 @@ async def post_start(now: datetime):
         projector.seed_seen(await loop.run_in_executor(None, seen_keys_from_log))   # repeat protection across restarts
     except Exception as e:
         log.warning("repeat protection seed failed: %s", e)
+    if LITE:                                      # no backup copy, no replay, no report warm-up: that was most of the memory
+        await asyncio.sleep(60)
+        asyncio.create_task(fleet_fill_loop())
+        return
     # housekeeping (old files, GPS purge, vacuum) is NOT done at startup any more — the hourly run at :30 does it.
     # the first minutes after a deploy belong to the people opening the dashboard, so the heavy repair waits too.
     await asyncio.sleep(90)
@@ -1374,7 +1396,7 @@ async def startup():
         store.set_settings({"sync_mode": "webhook"})
     try:
         import anyio.to_thread
-        anyio.to_thread.current_default_thread_limiter().total_tokens = 16   # 40 worker threads × a DB reader each was memory for nothing
+        anyio.to_thread.current_default_thread_limiter().total_tokens = 6 if LITE else 16   # 40 worker threads × a DB reader each was memory for nothing
     except Exception:
         pass
     store.close_stale_sessions(now)
@@ -1412,7 +1434,8 @@ async def startup():
     asyncio.create_task(intercom_match_loop())
     asyncio.create_task(loop_lag_monitor())
     asyncio.create_task(slack_loop())
-    asyncio.create_task(weekly_report_loop())
+    if not LITE:
+        asyncio.create_task(weekly_report_loop())
 
 
 def set_mode(m: str):
@@ -2058,7 +2081,7 @@ def api_state(city: str = "", done: int = 0):
     pc = by_city.get(city)
     age = (now - pc["at"]).total_seconds() if pc else None
     changed = PULSE_CACHE.get("changed_at")
-    if pc is None or age > 120 or (changed and changed > pc["at"] and age > 15):
+    if pc is None or age > (600 if LITE else 120) or (changed and changed > pc["at"] and age > (180 if LITE else 15)):
         today = store.delivered("today", now, city=city)
         done_by, last_by = {}, {}
         for o in today:
@@ -4605,8 +4628,21 @@ def api_v2_search(q: str = ""):
 @app.get("/v2", response_class=HTMLResponse, dependencies=[Depends(require_login)])
 @app.get("/app", response_class=HTMLResponse, dependencies=[Depends(require_login)])
 def dashboard_v2():
+    if LITE:
+        from fastapi.responses import RedirectResponse
+        return RedirectResponse("/")
     html = (Path(__file__).parent / "app.html").read_text(encoding="utf-8")
     return HTMLResponse(html, headers={"Cache-Control": "no-store, max-age=0", "Pragma": "no-cache"})
+
+
+@app.get("/history.db", dependencies=[Depends(require_login)])
+def history_db():
+    """The full history from before the small version — there for 7 days."""
+    p = DATA_DIR / lite.OLD
+    if not p.exists():
+        raise HTTPException(404, "The old history is not there (deleted 7 days after the change, or there never was one).")
+    from fastapi.responses import FileResponse
+    return FileResponse(p, filename=lite.OLD, media_type="application/octet-stream")
 
 
 @app.get("/health")
@@ -4629,5 +4665,5 @@ async def health():                                           # async: answers e
 @app.get("/", response_class=HTMLResponse, dependencies=[Depends(require_login)])
 @app.get("/dashboard", response_class=HTMLResponse, dependencies=[Depends(require_login)])
 def dashboard():
-    html = (Path(__file__).parent / "dashboard.html").read_text(encoding="utf-8")
+    html = (Path(__file__).parent / "dashboard.html").read_text(encoding="utf-8").replace("/*LITE*/false", "true" if LITE else "false")
     return HTMLResponse(html, headers={"Cache-Control": "no-store, max-age=0", "Pragma": "no-cache"})

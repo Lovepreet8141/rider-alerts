@@ -993,7 +993,17 @@ loadHandles(); setInterval(loadHandles,600000); refreshState(); route(); icStatu
     shifts: "M4 5h16v15H4zM4 10h16M9 3v4M15 3v4", fleet: "M3 17h18M5 17V9l7-5 7 5v8M9 17v-5h6v5", ins: "M12 3a6 6 0 0 0-3 11v3h6v-3a6 6 0 0 0-3-11zM10 21h4",
     menu: "M4 7h16M4 12h16M4 17h16", staff: "M3 20h18M6 16V9M10 16V5M14 16v-6M18 16v-9", u30: "M9 2h6M12 5a8 8 0 1 0 0 16 8 8 0 0 0 0-16zM12 9v4l2.5 2", proof: "M12 3l7 3v6c0 4.5-3 7.6-7 9-4-1.4-7-4.5-7-9V6zM9 12l2 2 4-4"
   };
-  const NAV = [
+  const LITE = /*LITE*/false;
+  if (LITE) {                                     // small version: hide what is switched off
+    const off = el => { if (el) el.style.display = "none"; };
+    for (const id of ["reportPanel", "sheetPanel"]) { const el = document.getElementById(id); if (el) { off(el); off(el.previousElementSibling); } }
+    ["slackWeeklyPrev", "slackWeeklySend", "pdfOrders"].forEach(id => off(document.getElementById(id)));
+    const w = document.getElementById("slackEvWeekly"); off(w && w.closest("label"));
+    const y = document.getElementById("system");
+    if (y) y.insertAdjacentHTML("beforebegin", '<div class="panel" style="margin-top:0"><b>Small version</b> — Intercom bot, live orders and Slack alerts. Orders are kept for 3 days. <a href="/history.db">Download the full old history</a> (there for 7 days after the change).</div>');
+  }
+  const only = a => LITE ? a.filter(n => ["overview", "live", "orders", "intercom", "settings"].includes(n.id)) : a;
+  const NAV = only([
     {id: "overview", label: "Now", icon: I.now, sec: "overview"},
     {id: "live", label: "City board", icon: I.city, sec: "live"},
     {id: "performance", label: "Performance", icon: I.perf, v2: "performance"},
@@ -1006,12 +1016,12 @@ loadHandles(); setInterval(loadHandles,600000); refreshState(); route(); icStatu
     {id: "intercom", label: "Intercom bot", icon: I.ic, sec: "intercom"},
     {id: "daily", label: "Reports", icon: I.rep, sec: "daily"},
     {id: "settings", label: "Settings", icon: I.set, sec: "settings"}
-  ];
-  const MORE = [
+  ]);
+  const MORE = only([
     {id: "riders", label: "Shifts & scores", icon: I.shifts, sec: "riders"},
     {id: "fleets", label: "Fleet scorecard", icon: I.fleet, sec: "fleets"},
     {id: "insights", label: "Insights", icon: I.ins, sec: "insights"}
-  ];
+  ]);
   const svg = (d, s) => `<svg width="${s || 18}" height="${s || 18}" viewBox="0 0 24 24" aria-hidden="true"><path d="${d}"/></svg>`;
   const city = () => { try { return typeof CITY === "string" ? CITY : ""; } catch (e) { return ""; } };
   const href = n => n.v2 ? `/v2#${n.v2}${city() ? "?city=" + encodeURIComponent(city()) : ""}` : `#${n.sec}`;
@@ -1021,9 +1031,9 @@ loadHandles(); setInterval(loadHandles,600000); refreshState(); route(); icStatu
     const a = (n, i, cls) => `<a href="${href(n)}" data-qnav="${n.id}" class="${cls || ""}" ${n.sec === h ? 'aria-current="page"' : ""}>${svg(n.icon)}<span>${n.label}</span>${i != null ? `<kbd>${(i + 1) % 10}</kbd>` : ""}</a>`;
     const nav = document.getElementById("qNav");
     if (nav) nav.innerHTML = NAV.map((n, i) => (i === 2 || i === 8 ? '<div class="q-navsep"></div>' : "") + a(n, i < 10 ? i : null)).join("") +
-      '<div class="q-navh">More</div>' + MORE.map(n => a(n, null, "q-more")).join("");
+      (MORE.length ? '<div class="q-navh">More</div>' : "") + MORE.map(n => a(n, null, "q-more")).join("");
     const tb = document.getElementById("qTabs");
-    if (tb) tb.innerHTML = ["overview", "live", "performance", "orders"].map(id => NAV.find(n => n.id === id)).map(n => `<a href="${href(n)}" data-qnav="${n.id}" ${n.sec === h ? 'aria-current="page"' : ""}>${svg(n.icon, 20)}<span>${n.label === "City board" ? "City" : n.label}</span></a>`).join("") +
+    if (tb) tb.innerHTML = ["overview", "live", LITE ? "intercom" : "performance", "orders"].map(id => NAV.find(n => n.id === id)).map(n => `<a href="${href(n)}" data-qnav="${n.id}" ${n.sec === h ? 'aria-current="page"' : ""}>${svg(n.icon, 20)}<span>${n.label === "City board" ? "City" : n.label}</span></a>`).join("") +
       `<button type="button" id="qMenuBtn">${svg(I.menu, 20)}<span>Menu</span></button>`;
     const mb = document.getElementById("qMenuBtn"); if (mb) mb.onclick = openMenu;
   }
