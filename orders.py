@@ -365,6 +365,17 @@ class RiderTracker:
         while h and now - h[0][0] > timedelta(minutes=20):
             h.popleft()
 
+    def prune(self, now: datetime) -> int:
+        """Forget legs and riders that are over: without this, every (rider, stop) pair of every order ever stayed in memory."""
+        n = 0
+        for k in [k for k, v in self.best.items() if now - v[1] > timedelta(hours=3)]:
+            self.best.pop(k, None); n += 1
+        for rid in [r for r, h in self.hist.items() if not h or now - h[-1][0] > timedelta(hours=2)]:
+            self.hist.pop(rid, None); n += 1
+        for rid in [r for r, p in self.pushes.items() if not p or now - p[-1] > timedelta(hours=2)]:
+            self.pushes.pop(rid, None); n += 1
+        return n
+
     def last_fix(self, rider_id):
         h = self.hist.get(rider_id)
         return h[-1] if h else None

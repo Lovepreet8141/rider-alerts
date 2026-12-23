@@ -13,6 +13,12 @@ Run:  uvicorn app:app --host 0.0.0.0 --port $PORT
 """
 from __future__ import annotations
 
+try:                                   # one malloc arena per worker thread kept memory that never came back:
+    import ctypes as _ct               # 2 arenas are plenty for this app (same as MALLOC_ARENA_MAX=2)
+    _ct.CDLL("libc.so.6").mallopt(-8, 2)
+except Exception:
+    pass
+
 import asyncio
 import json
 import logging
@@ -75,6 +81,9 @@ DATA_DIR.mkdir(parents=True, exist_ok=True)
 AREAS = [a.strip() for a in env("MUNICH_SERVICE_AREA_ID").split(",") if a.strip()]
 GPS_EVENTS = ("driver_location_updated",)        # 90 % of all events; processed live, never written to disk
 EVENT_FILE_DAYS = 3                               # daily raw-event files kept on the volume
+KEEP_DAYS = int(env("KEEP_DAYS", "35") or 35)     # days of orders kept in the database: this month + last week
+ARCHIVE_DAYS = int(env("ARCHIVE_DAYS", "7") or 7) # after this, an order keeps its numbers but not its raw details
+MEM_RESTART_MB = int(env("MEM_RESTART_MB", "1500") or 1500)   # safety net: restart at night above this memory
 
 
 def event_file(now: datetime) -> Path:
@@ -188,23 +197,30 @@ def housekeeping(now: datetime, startup: bool = False):
             freed += size - sum(len(x) + 1 for x in kept)
         except Exception as e:
             log.warning("could not shrink the legacy event file: %s", e)
-    store.cleanup(now)
+    night = 3 <= now.astimezone(BERLIN).hour < 6                # big deletes and VACUUM lock the database: quietest hours
+    deleted = store.cleanup(now, KEEP_DAYS, None if night else 20000)   # by day at most 20 000 rows an hour
     try:
-        store.archive_old(now, int(env("ARCHIVE_DAYS", "45") or 45))
+        store.archive_old(now, ARCHIVE_DAYS)
     except Exception as e:
         log.warning("archive failed: %s", e)
+    forgot = tracker.prune(now) + prune_memory(now)
     rep = disk_report()
-    quiet = not (11 <= now.astimezone(BERLIN).hour < 23)        # VACUUM locks the database for seconds — never at peak
-    # never at startup: with every city in the DB a VACUUM takes minutes and every request waits on the lock,
-    # which looked like "connecting…" after each deploy — only when the volume is really filling up (≥ 70 %)
-    if quiet and not startup and rep["free_mb"] > rep["db_mb"] * 1.3 + 20 and rep["pct"] and rep["pct"] >= 70:
+    # never at startup: a VACUUM can take minutes and every request waits on the lock. Run it when the volume is filling
+    # up, or when deleted rows left a lot of empty space inside the file (after old days were removed).
+    unused = store.free_space_bytes() / 1e6
+    if night and not startup and rep["free_mb"] > rep["db_mb"] * 1.3 + 20 and \
+            ((rep["pct"] and rep["pct"] >= 70) or (unused > 300 and unused > rep["db_mb"] * 0.25)):
         if store.vacuum():
             rep = disk_report()
+    store.log("info", f"housekeeping: deleted {deleted} rows older than {KEEP_DAYS} days · forgot {forgot} cached items · memory {rss_mb()} MB")
+    if night and not startup and rss_mb() > MEM_RESTART_MB:
+        store.log("warning", f"memory {rss_mb()} MB is over {MEM_RESTART_MB} MB — restarting in the quiet hours to give it back")
+        threading.Timer(5, lambda: os._exit(3)).start()   # Railway starts the app again by itself (restart on failure)
     store.log("info", f"housekeeping: freed {freed / 1e6:.0f} MB of event files · DB {rep['db_mb']} MB · volume {rep['used_mb']}/{rep['total_mb']} MB ({rep['pct']}%)")
     return rep
 SYNC_SECONDS = int(env("SYNC_SECONDS", "30") or 30)
 CITY = env("CITY_NAME", "Munich") or "Munich"
-VERSION = "9.8.1"
+VERSION = "9.9.0"
 STARTED = datetime.now(UTC)
 
 mt = MotionTools(MT_TOKEN)
@@ -1230,9 +1246,9 @@ async def post_start(now: datetime):
                 break
         if total:
             store.log("info", f"{total} older orders received their city / day columns")
-        archived = await loop.run_in_executor(None, store.archive_old, now, int(env("ARCHIVE_DAYS", "45") or 45))
+        archived = await loop.run_in_executor(None, store.archive_old, now, ARCHIVE_DAYS)
         if archived:
-            store.log("info", f"{archived} orders older than 90 days archived (numbers kept, details dropped)")
+            store.log("info", f"{archived} orders older than {ARCHIVE_DAYS} days archived (numbers kept, details dropped)")
         INSIGHTS_CACHE.clear(); PULSE_CACHE.clear(); NETWORK_CACHE.clear()
     except Exception as e:
         log.exception("backfill failed: %s", e)
@@ -2329,7 +2345,36 @@ def cached(key: tuple, ttl: int, now: datetime, build):
         return hit[1]
     data = build()
     PAGE_CACHE[key] = (now, data)
+    if len(PAGE_CACHE) > 60:                            # old periods and days are never asked again: drop them
+        for k in [k for k, v in PAGE_CACHE.items() if (now - v[0]).total_seconds() > 3600] or \
+                 sorted(PAGE_CACHE, key=lambda k: PAGE_CACHE[k][0])[:20]:
+            PAGE_CACHE.pop(k, None)
     return data
+
+
+def rss_mb() -> int:
+    """Memory the app holds right now (what Railway bills)."""
+    try:
+        with open("/proc/self/status") as f:
+            for line in f:
+                if line.startswith("VmRSS:"):
+                    return int(line.split()[1]) // 1024
+    except Exception:
+        pass
+    return 0
+
+
+def prune_memory(now: datetime) -> int:
+    """Hourly: forget what is only needed for a while (old page results, riders asked once, chats long over)."""
+    n = 0
+    for k in [k for k, v in PAGE_CACHE.items() if (now - v[0]).total_seconds() > 3600]:
+        PAGE_CACHE.pop(k, None); n += 1
+    for rid in [r for r, t in ENRICHED_RIDERS.items() if now - t > timedelta(hours=24)]:
+        ENRICHED_RIDERS.pop(rid, None); n += 1
+    for cid in [c for c, t in UNKNOWN_ASKED.items() if time.time() - t > 6 * 3600]:
+        UNKNOWN_ASKED.pop(cid, None); n += 1
+    _trim_memory()
+    return n
 
 
 @app.get("/api/riders-page", dependencies=[Depends(require_login)])

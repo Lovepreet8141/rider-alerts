@@ -587,14 +587,14 @@ class Store:
         cutoff = day_key(now - timedelta(days=keep_days))
         return self._chunked("UPDATE orders SET raw=NULL WHERE rowid IN (SELECT rowid FROM orders WHERE day < ? AND raw IS NOT NULL AND closed=1 LIMIT 2000)", (cutoff,))
 
-    def _chunked(self, sql, args) -> int:
+    def _chunked(self, sql, args, max_rows: int | None = None) -> int:
         """Big UPDATE/DELETE in slices of 2000 rows, each its own short write — never one statement that holds the
-        database for seconds while live events wait."""
+        database for seconds while live events wait. max_rows: stop after about that many (the rest waits for the next run)."""
         total = 0
         while True:
             n = self._exec(sql, args).rowcount
             total += max(n, 0)
-            if n < 2000:
+            if n < 2000 or (max_rows and total >= max_rows):
                 return total
             time.sleep(0.05)
 
@@ -735,10 +735,33 @@ class Store:
         d = sum(haversine_m(a["lat"], a["lng"], b["lat"], b["lng"]) for a, b in zip(pts, pts[1:]))
         return round(d / 1000, 1)
 
-    def cleanup(self, now: datetime):
-        self._chunked("DELETE FROM positions WHERE rowid IN (SELECT rowid FROM positions WHERE at < ? LIMIT 2000)", (iso(now - timedelta(days=self.POSITION_KEEP_DAYS)),))
-        self._chunked("DELETE FROM rider_sessions WHERE rowid IN (SELECT rowid FROM rider_sessions WHERE online_at < ? LIMIT 2000)", (iso(now - timedelta(days=60)),))
-        self._chunked("DELETE FROM alerts WHERE rowid IN (SELECT rowid FROM alerts WHERE opened_at < ? LIMIT 2000)", (iso(now - timedelta(days=90)),))
+    def cleanup(self, now: datetime, keep_days: int = 35, max_rows: int | None = None) -> int:
+        """Only the last keep_days days stay in the database (35 = this month plus last week, on any day of the month).
+        Older orders, alerts, sessions, hand-backs, shifts and messages are deleted; the daily summary numbers stay."""
+        keep_days = max(8, int(keep_days or 35))
+        cut_at, cut_day = iso(now - timedelta(days=keep_days)), day_key(now - timedelta(days=keep_days))
+        n = self._chunked("DELETE FROM positions WHERE rowid IN (SELECT rowid FROM positions WHERE at < ? LIMIT 2000)", (iso(now - timedelta(days=self.POSITION_KEEP_DAYS)),))
+        n += self._chunked("DELETE FROM rider_sessions WHERE rowid IN (SELECT rowid FROM rider_sessions WHERE online_at < ? LIMIT 2000)", (cut_at,))
+        n += self._chunked("DELETE FROM alerts WHERE rowid IN (SELECT rowid FROM alerts WHERE opened_at < ? AND resolved_at IS NOT NULL LIMIT 2000)", (cut_at,))
+        n += self._chunked("DELETE FROM orders WHERE rowid IN (SELECT rowid FROM orders WHERE day IS NOT NULL AND day < ? LIMIT 2000)", (cut_day,), max_rows)
+        for table in ("handbacks", "shifts", "auto_msgs", "day_cube"):
+            try:
+                n += self._chunked(f"DELETE FROM {table} WHERE rowid IN (SELECT rowid FROM {table} WHERE day < ? LIMIT 2000)", (cut_day,))
+            except Exception:
+                pass                                     # a table that does not exist yet
+        if len(self._alert_written) > 20000:
+            self._alert_written.clear()                  # only skips identical UPDATEs; safe to forget
+        if len(getattr(self, "_last_pos", None) or {}) > 20000:
+            self._last_pos = {}
+        return n
+
+    def free_space_bytes(self) -> int:
+        """Space inside the database file that deleted rows left behind (VACUUM gives it back to the disk)."""
+        try:
+            c = self._reader()
+            return c.execute("PRAGMA page_size").fetchone()[0] * c.execute("PRAGMA freelist_count").fetchone()[0]
+        except Exception:
+            return 0
 
     def backup_to(self, path: str):
         """Copies through its own connection — the writer (and so the webhook) is never blocked by a backup."""
